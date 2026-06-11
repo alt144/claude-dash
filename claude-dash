@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""claude-dash — status of Claude Code CLI sessions across your terminals.
+
+Reads ~/.claude/sessions/<pid>.json (written by claude itself) for ground-truth
+status: busy / idle / waiting (+ waitingFor reason).
+
+Modes:
+  claude-dash             one-shot table (interactive CLI sessions only)
+  claude-dash --watch     redraw every 2s in terminal
+  claude-dash --all       include sdk-cli / non-interactive sessions
+  claude-dash --swiftbar  SwiftBar plugin output (auto when SWIFTBAR=1)
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+SESSIONS_DIR = HOME / ".claude" / "sessions"
+PROJECTS_DIR = HOME / ".claude" / "projects"
+
+ICON = {
+    "waiting": "⏳",
+    "busy":    "⚡",
+    "idle":    "✓",
+    "stale":   "?",
+}
+SWIFTBAR_COLOR = {
+    "waiting": "red",
+    "busy":    "orange",
+    "idle":    "gray",
+    "stale":   "gray",
+}
+# State ordering for display (most attention-worthy first).
+STATE_ORDER = {"waiting": 0, "busy": 1, "idle": 2, "stale": 3}
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+def ps_tty_cpu(pid: int) -> tuple[str, float]:
+    out = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "tty=,pcpu="],
+        capture_output=True, text=True,
+    ).stdout.strip()
+    if not out:
+        return "??", 0.0
+    parts = out.split()
+    if len(parts) < 2:
+        return "??", 0.0
+    try:
+        return parts[0], float(parts[1])
+    except ValueError:
+        return parts[0], 0.0
+
+
+def load_sessions() -> list[dict]:
+    if not SESSIONS_DIR.is_dir():
+        return []
+    out = []
+    for f in SESSIONS_DIR.glob("*.json"):
+        try:
+            d = json.loads(f.read_text())
+        except Exception:
+            continue
+        pid = d.get("pid")
+        if not isinstance(pid, int) or not pid_alive(pid):
+            continue
+        out.append(d)
+    return out
+
+
+def jsonl_for(session: dict) -> Path | None:
+    """Locate the session's transcript JSONL — uses sessionId so encoding doesn't matter."""
+    sid = session.get("sessionId")
+    if not sid:
+        return None
+    matches = list(PROJECTS_DIR.glob(f"*/{sid}.jsonl"))
+    return matches[0] if matches else None
+
+
+def derive_state(session: dict) -> str:
+    s = session.get("status")
+    if s in ("busy", "idle", "waiting"):
+        return s
+    return "stale"
+
+
+def fmt_age(seconds: float | None) -> str:
+    if seconds is None:
+        return "-"
+    s = int(seconds)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    if s < 86400:
+        return f"{s // 3600}h"
+    return f"{s // 86400}d"
+
+
+def collect(include_all: bool) -> list[dict]:
+    rows: list[dict] = []
+    now_ms = int(time.time() * 1000)
+    for sess in load_sessions():
+        if not include_all and sess.get("entrypoint") != "cli":
+            continue
+        pid = sess["pid"]
+        tty, cpu = ps_tty_cpu(pid)
+        updated_ms = sess.get("updatedAt")
+        idle_s = (now_ms - updated_ms) / 1000 if isinstance(updated_ms, int) else None
+        rows.append({
+            "pid": pid,
+            "tty": tty,
+            "cpu": cpu,
+            "cwd": sess.get("cwd", "?"),
+            "project": Path(sess.get("cwd", "?")).name,
+            "state": derive_state(sess),
+            "waiting_for": sess.get("waitingFor"),
+            "idle_s": idle_s,
+            "kind": sess.get("kind", ""),
+            "entrypoint": sess.get("entrypoint", ""),
+            "session_id": sess.get("sessionId", "")[:8],
+        })
+
+    rows.sort(key=lambda r: (STATE_ORDER.get(r["state"], 9), -(r["cpu"] or 0), r["pid"]))
+    return rows
+
+
+# ---------- Renderers ----------
+
+def render_state(r: dict) -> str:
+    s = r["state"]
+    label = s
+    if s == "waiting" and r.get("waiting_for"):
+        label = f"waiting ({r['waiting_for']})"
+    return label
+
+
+def print_table(rows: list[dict]) -> None:
+    if not rows:
+        print("No claude CLI sessions found.")
+        return
+    header = f"{'  STATE':<32} {'PID':<7} {'TTY':<10} {'CPU%':>5}  {'IDLE':>6}  {'PROJECT'}"
+    print(header)
+    print("─" * len(header))
+    for r in rows:
+        icon = ICON.get(r["state"], "?")
+        state_label = render_state(r)
+        print(
+            f"{icon} {state_label:<30} {r['pid']:<7} {r['tty']:<10} {r['cpu']:>5.1f}  "
+            f"{fmt_age(r['idle_s']):>6}  {r['project']}"
+        )
+
+
+def print_swiftbar(rows: list[dict]) -> None:
+    counts = {"waiting": 0, "busy": 0, "idle": 0, "stale": 0}
+    for r in rows:
+        counts[r["state"]] = counts.get(r["state"], 0) + 1
+
+    title_parts = []
+    if counts["waiting"]:
+        title_parts.append(f"⏳{counts['waiting']}")
+    if counts["busy"]:
+        title_parts.append(f"⚡{counts['busy']}")
+    if counts["idle"]:
+        title_parts.append(f"✓{counts['idle']}")
+    if not title_parts:
+        title_parts.append("∅")
+    # Color the title if anything needs attention
+    title = " ".join(title_parts)
+    if counts["waiting"]:
+        title += " | color=red"
+    print(title)
+    print("---")
+    print(f"Claude sessions: {len(rows)} | font=Menlo size=11")
+    print("---")
+    for r in rows:
+        icon = ICON.get(r["state"], "?")
+        color = SWIFTBAR_COLOR.get(r["state"], "gray")
+        state_label = render_state(r)
+        head = (
+            f"{icon} {state_label:<28} {r['project']:<26}"
+            f" PID {r['pid']:<6} TTY {r['tty']:<8} CPU {r['cpu']:>5.1f}%  idle {fmt_age(r['idle_s'])}"
+        )
+        print(f"{head} | font=Menlo size=11 color={color} trim=false")
+        print(f"--cwd: {r['cwd']} | font=Menlo size=10 color=gray")
+        print(f"--session: {r['session_id']}  ({r['kind']}/{r['entrypoint']}) | font=Menlo size=10 color=gray")
+    print("---")
+    print("Refresh | refresh=true")
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    include_all = "--all" in args
+    rows = collect(include_all=include_all)
+
+    if "--swiftbar" in args or os.environ.get("SWIFTBAR") == "1":
+        print_swiftbar(rows)
+        return
+
+    if "--watch" in args:
+        try:
+            while True:
+                os.system("clear")
+                print_table(collect(include_all=include_all))
+                time.sleep(2)
+        except KeyboardInterrupt:
+            pass
+        return
+
+    print_table(rows)
+
+
+if __name__ == "__main__":
+    main()
